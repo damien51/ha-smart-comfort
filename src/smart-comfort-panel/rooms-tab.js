@@ -202,6 +202,8 @@ export class SmartComfortPanelRooms {
     const all = [
       ["temperature", "temperature"],
       ["co2", "co2"],
+      ["tvoc", "tvoc"],
+      ["hcho", "hcho"],
       ["humidity", "humidity"],
       ["noise", "noise"],
       // Indoor air: lists (the worst counts), the purifiers' sensors too.

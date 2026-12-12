@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from custom_components.smart_comfort.config import build_settings, in_window, parse_time, slugify
+from custom_components.smart_comfort.config import (
+    build_settings,
+    concentration,
+    in_window,
+    parse_time,
+    slugify,
+)
 from custom_components.smart_comfort.engine import (
     REASON_NEW,
     REASON_ONGOING,
@@ -718,6 +724,81 @@ def test_polluted_air_handled_by_a_purifier_and_overrides():
     # A room without any air sensor: its polluted air episodes go away.
     e.update_settings(settings())
     assert not e.episodes
+
+
+def test_concentration_from_the_sensor_unit():
+    """TVOC and formaldehyde readings are read in µg/m³, whatever the unit of their sensor."""
+    assert concentration("hcho", 100, "ppb") == 123
+    assert concentration("tvoc", 100, "ppb") == 376
+    assert concentration("hcho", 1, "ppm") == 1230
+    assert concentration("tvoc", 1, "ppm") == 3760
+    assert concentration("tvoc", 1.2, "mg/m³") == 1200
+    assert concentration("tvoc", 1.2, "mg/m3") == 1200
+    assert concentration("hcho", 80, "µg/m³") == 80
+    assert concentration("hcho", 80, "ug/m³") == 80
+    assert concentration("hcho", 80, " μg/m³ ") == 80
+    # A unit not recognised (or none at all): the value is compared as it is.
+    assert concentration("tvoc", 900, "index") == 900
+    assert concentration("tvoc", 900, None) == 900
+    assert concentration("tvoc", None, "ppb") is None
+
+
+def test_voc_and_formaldehyde_defaults_and_overrides():
+    s = build_settings(
+        {
+            "rooms": [
+                {"name": "Séjour", "tvoc": "sensor.tvoc", "hcho": "sensor.hcho"},
+                {"name": "Cave", "type": "annex", "tvoc": "sensor.voc2"},
+                {
+                    "name": "Bureau",
+                    "hcho": "sensor.hcho3",
+                    "alerts": {"hcho_high": {"threshold": 60}},
+                },
+            ]
+        }
+    )
+    salon, cave, bureau = s.rooms
+    assert (salon.tvoc, salon.hcho) == ("sensor.tvoc", "sensor.hcho")
+    # Their sensors are followed like the temperature ones: a change re-evaluates the room.
+    assert "sensor.tvoc" in salon.sensors and "sensor.hcho" in salon.sensors
+    tvoc, hcho = salon.alerts["tvoc_high"], salon.alerts["hcho_high"]
+    assert (tvoc.enabled, tvoc.threshold, tvoc.hysteresis, tvoc.delay, tvoc.severity) == (
+        True,
+        1000,
+        150,
+        10,
+        "warning",
+    )
+    assert (hcho.enabled, hcho.threshold, hcho.hysteresis, hcho.delay, hcho.severity) == (True, 100, 20, 10, "warning")
+    # An annex is not alerted on the air of the room unless asked to.
+    assert not cave.alerts["tvoc_high"].enabled and not cave.alerts["hcho_high"].enabled
+    # A room's own threshold, the other defaults kept.
+    assert bureau.alerts["hcho_high"].threshold == 60
+    assert bureau.alerts["hcho_high"].hysteresis == 20
+    assert bureau.alerts["tvoc_high"].threshold == 1000
+
+
+def test_voc_and_formaldehyde_alerts():
+    e = Engine(settings())
+    readings = {"chambre_lea": RoomReading(temperature=21.0, tvoc=1200, hcho=150)}
+    for m in (0, 5, 10):
+        assert run(e, m, readings)[1] is None
+    _, result = run(e, 15, readings)
+    assert isinstance(result, Digest)
+    assert sorted(i.episode.kind for i in result.items) == ["hcho_high", "tvoc_high"]
+    title, message, icon = render(result, {"decimal": ","}, T0)
+    assert "2" in title
+    assert "Chambre Léa: volatile organic compounds 1200 µg/m³, above 1000 µg/m³ — air the room" in message
+    assert "Chambre Léa: formaldehyde 150 µg/m³, above 100 µg/m³ — air the room" in message
+    assert icon in ("🧪", "⚗️")
+    # Hysteresis: 800 is clear of 1000 - 150, 900 is not.
+    run(e, 25, {"chambre_lea": RoomReading(temperature=21.0, tvoc=900, hcho=150)})
+    assert "chambre_lea|tvoc_high" in e.episodes
+    run(e, 26, {"chambre_lea": RoomReading(temperature=21.0, tvoc=800, hcho=150)})
+    assert "chambre_lea|tvoc_high" not in e.episodes
+    # No reading at all: unknown, the episode holds.
+    run(e, 30, {"chambre_lea": RoomReading(temperature=21.0)})
+    assert "chambre_lea|hcho_high" in e.episodes
 
 
 def _seasonal_rooms(**seasonal):

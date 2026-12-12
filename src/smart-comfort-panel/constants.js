@@ -12,6 +12,8 @@ export const KIND_ICONS = {
   too_cold: "mdi:thermometer-low",
   window_open_cold: "mdi:snowflake-alert",
   co2_high: "mdi:molecule-co2",
+  tvoc_high: "mdi:spray",
+  hcho_high: "mdi:molecule",
   polluted_air: "mdi:blur",
   humidity_high: "mdi:water-percent-alert",
   condensation_risk: "mdi:mushroom-outline",
@@ -43,6 +45,8 @@ export const ROOM_ICONS = [
 
 export const UNITS = {
   co2_high: "ppm",
+  tvoc_high: "µg/m³",
+  hcho_high: "µg/m³",
   polluted_air: "µg/m³",
   humidity_high: "%",
   air_to_dry: "g/m³",

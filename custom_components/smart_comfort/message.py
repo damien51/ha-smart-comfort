@@ -11,6 +11,7 @@ from .const import (
     KIND_CLOSE_WINDOWS,
     KIND_CO2,
     KIND_CONDENSATION,
+    KIND_HCHO,
     KIND_HEATING_FAULT,
     KIND_HUMIDITY,
     KIND_NOISE,
@@ -20,6 +21,7 @@ from .const import (
     KIND_TANK_FULL,
     KIND_TOO_COLD,
     KIND_TOO_HOT,
+    KIND_TVOC,
     KIND_VENTILATE,
     KIND_WINDOW_OPEN_COLD,
 )
@@ -34,6 +36,8 @@ ICONS = {
     KIND_TOO_COLD: "❄️",
     KIND_WINDOW_OPEN_COLD: "🥶",
     KIND_CO2: "🌬️",
+    KIND_TVOC: "🧪",
+    KIND_HCHO: "⚗️",
     KIND_POLLUTED: "🌫️",
     KIND_HUMIDITY: "💧",
     KIND_CONDENSATION: "🍄",
@@ -65,6 +69,8 @@ FALLBACK = {
     "line_close_windows": "{outdoor} °C outside, {temperature} °C inside — close {openings}",
     "line_window_open_cold": "{openings} open, {outdoor} °C outside",
     "line_co2_high": "CO₂ {value} ppm — air the room",
+    "line_tvoc_high": "volatile organic compounds {value} µg/m³, above {threshold} µg/m³ — air the room",
+    "line_hcho_high": "formaldehyde {value} µg/m³, above {threshold} µg/m³ — air the room",
     "line_polluted_air": "{pollutant} {value} µg/m³, above {threshold} µg/m³",
     "line_polluted_air_index": "air quality {value}/6, above {threshold}/6",
     "line_humidity_high": "humidity {value} % — air the room",
@@ -84,6 +90,8 @@ FALLBACK = {
 
 DIGITS = {
     KIND_CO2: 0,
+    KIND_TVOC: 0,
+    KIND_HCHO: 0,
     KIND_POLLUTED: 0,
     KIND_HUMIDITY: 0,
     KIND_PELLETS_LOW: 0,
