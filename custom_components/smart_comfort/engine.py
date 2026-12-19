@@ -8,7 +8,7 @@ false beyond the hysteresis. Unknown readings (unavailable sensors) leave it as 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -16,10 +16,12 @@ from .config import AlertSettings, Room, Settings
 from .const import (
     CLEAR_RETRIES,
     CLEAR_RETRY,
+    FLOOD_SUMMARY_AFTER,
     HISTORY_DAYS,
     HISTORY_SIZE,
     KIND_AIR_TO_DRY,
     KIND_BAD_AIR_OUTSIDE,
+    KIND_CAN_CLOSE,
     KIND_CLOSE_WINDOWS,
     KIND_CO2,
     KIND_CONDENSATION,
@@ -46,6 +48,9 @@ REASON_REMINDER = "reminder"
 REASON_WORSE = "worse"
 REASON_ONGOING = "ongoing"
 
+# Kinds a household alert stands for once enough living spaces have them at once.
+HOUSEHOLD_KINDS = (KIND_TOO_HOT, KIND_TOO_COLD)
+
 # Kinds a running device takes care of: not notified when suppress_when_handled. Too hot: an air conditioner
 # cooling or a fan blowing (the room id in `handled`); polluted air: a purifier boosting; damp: a dehumidifier
 # drying; too cold: a heater heating (the episode key).
@@ -53,7 +58,7 @@ HANDLED_KINDS = frozenset(
     {KIND_TOO_HOT, KIND_POLLUTED, KIND_HUMIDITY, KIND_CONDENSATION, KIND_AIR_TO_DRY, KIND_TOO_COLD}
 )
 # Kinds that need the outdoor temperature.
-OUTDOOR_KINDS = frozenset({KIND_VENTILATE, KIND_CLOSE_WINDOWS, KIND_WINDOW_OPEN_COLD, KIND_AIR_TO_DRY})
+OUTDOOR_KINDS = frozenset({KIND_VENTILATE, KIND_CLOSE_WINDOWS, KIND_WINDOW_OPEN_COLD, KIND_CAN_CLOSE, KIND_AIR_TO_DRY})
 # Kinds that need the outdoor humidity.
 HUMIDITY_OUTDOOR_KINDS = frozenset({KIND_AIR_TO_DRY})
 # Damp problems airing can dry: while the room has one, air_to_dry tells whether opening would.
@@ -63,14 +68,16 @@ NOISE_OUTDOOR_KINDS = frozenset({KIND_NOISY_OUTSIDE})
 # Kinds that need the outdoor air quality.
 AIR_OUTDOOR_KINDS = frozenset({KIND_BAD_AIR_OUTSIDE})
 # Kinds about an open opening.
-OPENING_KINDS = frozenset({KIND_CLOSE_WINDOWS, KIND_WINDOW_OPEN_COLD, KIND_NOISY_OUTSIDE, KIND_BAD_AIR_OUTSIDE})
+OPENING_KINDS = frozenset(
+    {KIND_CLOSE_WINDOWS, KIND_WINDOW_OPEN_COLD, KIND_CAN_CLOSE, KIND_NOISY_OUTSIDE, KIND_BAD_AIR_OUTSIDE}
+)
 # Comfort problems an open window works on: while the room has one (pending or active), an opening open in the
 # cold is no alert. window_open_cold is evaluated after them.
 AIRING_KINDS = frozenset(
     {KIND_TOO_HOT, KIND_CO2, KIND_TVOC, KIND_HCHO, KIND_POLLUTED, KIND_HUMIDITY, KIND_CONDENSATION}
 )
-# air_to_dry after the damp kinds, window_open_cold last.
-_LAST = (KIND_AIR_TO_DRY, KIND_WINDOW_OPEN_COLD)
+# air_to_dry after the damp kinds, can_close after CO₂, window_open_cold last (quiet while can_close tells it).
+_LAST = (KIND_AIR_TO_DRY, KIND_CAN_CLOSE, KIND_WINDOW_OPEN_COLD)
 EVALUATION_ORDER = (*(k for k in KINDS if k not in _LAST), *_LAST)
 # Readings each kind is computed from (RoomReading field names, "outdoor" for the outdoor temperature,
 # "outdoor_noise" and "outdoor_air" for the outdoor noise and air quality).
@@ -80,6 +87,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
     KIND_VENTILATE: ("temperature", "outdoor"),
     KIND_CLOSE_WINDOWS: ("temperature", "outdoor"),
     KIND_WINDOW_OPEN_COLD: ("outdoor",),
+    KIND_CAN_CLOSE: ("co2", "outdoor"),
     KIND_CO2: ("co2",),
     # Volatile organic compounds and formaldehyde (µg/m³), each its own sensor.
     KIND_TVOC: ("tvoc",),
@@ -138,6 +146,9 @@ class RoomReading:
     tank_full: bool | None = None
     heating_fault: float | None = None
     pellets: float | None = None
+    # CO₂ when the room's openings were opened (None while closed) and how well they air it (airing.efficiency).
+    aired_co2: float | None = None
+    airing: dict[str, Any] | None = None
     # A fan or air conditioner of the room is working on it.
     handled: bool = False
     # Readings (field names) whose entity no longer exists: their problems end instead of holding.
@@ -277,6 +288,16 @@ def check(kind: str, s: AlertSettings, r: RoomReading, outdoor: float | None, ac
         details = {"outdoor": outdoor, "temperature": r.temperature, "openings": list(r.open or [])}
         hot = s.min_outdoor is None or outdoor >= s.min_outdoor - h
         return Check(bool(r.any_open) and hot and diff >= s.threshold - h, diff, details)
+    if kind == KIND_CAN_CLOSE:
+        if not r.has_openings:
+            return Check(False)
+        if r.co2 is None or outdoor is None or r.any_open is None or s.threshold is None:
+            return Check(None)
+        if not r.any_open or r.aired_co2 is None or r.aired_co2 <= s.threshold:
+            return Check(False)  # Closed, or opened while the CO₂ was fine: nothing aired out.
+        cold = s.max_outdoor is None or outdoor <= s.max_outdoor + h
+        details = {"outdoor": outdoor, "openings": list(r.open or []), "threshold": s.threshold, **(r.airing or {})}
+        return Check(cold and r.co2 <= s.threshold + h, r.co2, details)
     if kind == KIND_WINDOW_OPEN_COLD:
         if not r.has_openings:
             return Check(False)
@@ -326,6 +347,8 @@ class Episode:
     snoozed_until: datetime | None = None
     # The worst value seen during the episode (highest, or lowest for the kinds that go down).
     peak: float | None = None
+    # Reminders sent since the first notification (the critical reminders' schedule moves on with it).
+    reminders: int = 0
 
     @property
     def key(self) -> str:
@@ -344,6 +367,7 @@ class Episode:
             "acknowledged": self.acknowledged,
             "snoozed_until": _iso(self.snoozed_until),
             "peak": self.peak,
+            "reminders": self.reminders,
         }
 
     def finished(self, end: datetime) -> dict[str, Any]:
@@ -357,6 +381,7 @@ class Episode:
             "peak": self.peak if self.peak is not None else self.value,
             "details": self.details,
             "notified": self.notified_at is not None,
+            "acknowledged": self.acknowledged,
         }
 
     @classmethod
@@ -373,6 +398,7 @@ class Episode:
             acknowledged=bool(data.get("acknowledged")),
             snoozed_until=_dt(data.get("snoozed_until")),
             peak=data.get("peak"),
+            reminders=int(data.get("reminders") or 0),
         )
 
 
@@ -393,6 +419,17 @@ class Item:
     room_name: str
     severity: str
     reason: str
+    # A household alert: every episode it stands for (the worst first, `episode`) and their rooms' names.
+    episodes: list[Episode] = field(default_factory=list)
+    rooms: list[str] = field(default_factory=list)
+
+    @property
+    def household(self) -> bool:
+        return bool(self.rooms)
+
+    @property
+    def all_episodes(self) -> list[Episode]:
+        return self.episodes or [self.episode]
 
 
 @dataclass
@@ -402,7 +439,20 @@ class Digest:
 
     @property
     def keys(self) -> list[str]:
-        return [i.episode.key for i in self.items]
+        return [ep.key for i in self.items for ep in i.all_episodes]
+
+
+@dataclass
+class Summary:
+    """The flood guard let a restless room go quiet: what happened meanwhile, sent once it settled."""
+
+    room: str
+    room_name: str
+    count: int
+    kinds: list[str]
+    start: datetime
+    end: datetime
+    severity: str
 
 
 @dataclass
@@ -432,6 +482,12 @@ class Engine:
         self.last_keys: list[str] | None = None
         # Finished episodes, oldest first (Episode.finished): what the calendar shows.
         self.history: list[dict[str, Any]] = []
+        # Flood guard: when each room's alerts started (within the window), and the rooms gone quiet: since when,
+        # how many alerts and of which kinds meanwhile.
+        self.starts: dict[str, list[datetime]] = {}
+        self.floods: dict[str, dict[str, Any]] = {}
+        # Guests at home (household mode): the comfort thresholds tightened by the guest margin.
+        self.guests = False
 
     # Settings and persistence.
 
@@ -466,6 +522,11 @@ class Engine:
             "shown": self.shown,
             "last_keys": self.last_keys,
             "history": self.history,
+            "starts": {room: [t.isoformat() for t in times] for room, times in self.starts.items()},
+            "floods": {
+                room: {**f, "since": f["since"].isoformat(), "kinds": sorted(f["kinds"])}
+                for room, f in self.floods.items()
+            },
         }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -488,6 +549,21 @@ class Engine:
             ]
         if isinstance(last_keys := data.get("last_keys"), list):
             self.last_keys = [str(k) for k in last_keys]
+        for room, times in (data.get("starts") or {}).items():
+            try:
+                self.starts[room] = [datetime.fromisoformat(t) for t in times]
+            except (TypeError, ValueError):
+                continue
+        for room, flood in (data.get("floods") or {}).items():
+            try:
+                self.floods[room] = {
+                    "since": datetime.fromisoformat(flood["since"]),
+                    "count": int(flood.get("count") or 0),
+                    "kinds": set(flood.get("kinds") or []),
+                    "severity": str(flood.get("severity") or SEVERITIES[0]),
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
         self.update_settings(self.settings)
 
     # Evaluation.
@@ -499,13 +575,17 @@ class Engine:
             if reading is None:
                 continue
             for kind in EVALUATION_ORDER:
-                s = room.alerts[kind]
+                s = self._settings(room, kind)
                 key = f"{room.id}|{kind}"
                 ep = self.episodes.get(key)
                 if not s.enabled:
                     continue
                 result = check(kind, s, reading, outdoor, ep is not None)
-                if kind == KIND_WINDOW_OPEN_COLD and result.state and self._airing(room.id):
+                if (
+                    kind == KIND_WINDOW_OPEN_COLD
+                    and result.state
+                    and (self._airing(room.id) or f"{room.id}|{KIND_CAN_CLOSE}" in self.episodes)
+                ):
                     # Open for a reason: the delay starts again once that problem is over.
                     result = Check(False)
                 if kind == KIND_AIR_TO_DRY and result.state and not self._damp(room.id):
@@ -526,10 +606,86 @@ class Engine:
                     ep.peak = ep.value
                 if not ep.active and now - ep.since >= timedelta(minutes=s.delay):
                     ep.active = True
+                    self._started(ep, s, now)
+        self._settle(now)
         self.snoozes = {k: v for k, v in self.snoozes.items() if v > now}
         oldest = (now - timedelta(days=HISTORY_DAYS)).isoformat()
         if self.history and self.history[0]["end"] < oldest:
             self.history = [h for h in self.history if h["end"] >= oldest]
+
+    def _settings(self, room: Room, kind: str) -> AlertSettings:
+        """The room's settings for the kind; with guests, too hot and too cold come sooner by the guest margin."""
+        s = room.alerts[kind]
+        margin = self.settings.guest_margin
+        if self.guests and margin and s.threshold is not None and not room.is_annex:
+            if kind == KIND_TOO_HOT:
+                return replace(s, threshold=s.threshold - margin)
+            if kind == KIND_TOO_COLD:
+                return replace(s, threshold=s.threshold + margin)
+        return s
+
+    # Flood guard.
+
+    def _started(self, ep: Episode, s: AlertSettings, now: datetime) -> None:
+        """An alert started: counted for the flood guard; past the limit, the room goes quiet."""
+        limit = self.settings.flood_count
+        if limit <= 0:
+            return
+        window = timedelta(minutes=self.settings.flood_minutes)
+        times = [t for t in self.starts.get(ep.room, []) if now - t < window] + [now]
+        self.starts[ep.room] = times
+        flood = self.floods.get(ep.room)
+        if flood is None and len(times) > limit:
+            # The alerts of the window so far are part of it (notified or not).
+            flood = self.floods[ep.room] = {
+                "since": times[0],
+                "count": len(times) - 1,
+                "kinds": set(),
+                "severity": s.severity,
+            }
+            flood["kinds"].update(e.kind for e in self.episodes.values() if e.room == ep.room and e.active)
+        if flood is not None:
+            flood["count"] += 1
+            flood["kinds"].add(ep.kind)
+            if _severity_rank(s.severity) > _severity_rank(flood["severity"]):
+                flood["severity"] = s.severity
+
+    def _settle(self, now: datetime) -> None:
+        """Forget the starts out of the window."""
+        window = timedelta(minutes=self.settings.flood_minutes)
+        self.starts = {r: kept for r, t in self.starts.items() if (kept := [x for x in t if now - x < window])}
+
+    def flooding(self, room_id: str) -> bool:
+        return room_id in self.floods
+
+    def _flood_over(self, room_id: str, now: datetime) -> bool:
+        """The room settled (its alert rate back under the limit), or the summary can't wait any longer."""
+        flood = self.floods[room_id]
+        if now - flood["since"] >= timedelta(minutes=FLOOD_SUMMARY_AFTER):
+            return True
+        return len(self.starts.get(room_id, [])) <= self.settings.flood_count // 2
+
+    def _summary(self, now: datetime, gates: Gates) -> Summary | None:
+        """The summary of a flood that is over, if it may go out now. The room's alerts still on are told in it:
+        notified again only when they get worse or are reminded."""
+        if not gates.enabled or gates.starting:
+            return None
+        for room_id in list(self.floods):
+            if not self._flood_over(room_id, now):
+                continue
+            if gates.hold and self.floods[room_id]["severity"] != SEVERITY_CRITICAL:
+                continue
+            flood = self.floods.pop(room_id)
+            room = self.settings.room(room_id)
+            if room is None or flood["count"] <= 0:
+                continue
+            for ep in self.episodes.values():
+                if ep.room == room_id and ep.active and ep.notified_at is None:
+                    ep.notified_at, ep.notified_value = now, ep.value
+            return Summary(
+                room_id, room.name, flood["count"], sorted(flood["kinds"]), flood["since"], now, flood["severity"]
+            )
+        return None
 
     def _airing(self, room_id: str) -> bool:
         """The room has a problem an open window works on (CO₂, polluted air, humidity, too hot)."""
@@ -580,6 +736,10 @@ class Engine:
         if s.escalation > 0 and worsening(ep.kind, ep.value, ep.notified_value) >= s.escalation:
             return REASON_WORSE
         reminder = self.settings.reminder
+        schedule = self.settings.critical_reminders
+        if s.severity == SEVERITY_CRITICAL and schedule:
+            # Until acknowledged: 15, 30, 60… minutes after the notification and each reminder, the last one repeats.
+            reminder = schedule[min(ep.reminders, len(schedule) - 1)]
         if reminder > 0 and now - ep.notified_at >= timedelta(minutes=reminder):
             return REASON_REMINDER
         return None
@@ -595,8 +755,10 @@ class Engine:
 
     # Sending.
 
-    def step(self, now: datetime, gates: Gates, handled: set[str]) -> Digest | Clear | None:
+    def step(self, now: datetime, gates: Gates, handled: set[str]) -> Digest | Clear | Summary | None:
         """What to send now, if anything. The caller sends it, then marks a digest with `sent()`."""
+        if (summary := self._summary(now, gates)) is not None:
+            return summary
         visible = self.visible(now, handled)
         if (
             self.shown
@@ -611,6 +773,8 @@ class Engine:
 
         due: dict[str, str] = {}
         for ep, room in visible:
+            if ep.notified_at is None and self.flooding(ep.room):
+                continue  # Quiet until the room settles: told in its summary.
             if (reason := self._reason(ep, room.alerts[ep.kind], now)) is not None:
                 due[ep.key] = reason
         if not due:
@@ -632,10 +796,37 @@ class Engine:
             return None
         return self._digest([(ep, room) for ep, room in visible if sendable(ep, room)], due)
 
+    def household(self, items: list[tuple[Episode, Room]]) -> dict[str, list[tuple[Episode, Room]]]:
+        """The household alerts among these problems: by kind, the living spaces having it, worst first."""
+        limit = self.settings.household_rooms
+        if limit <= 0:
+            return {}
+        out = {}
+        for kind in HOUSEHOLD_KINDS:
+            hit = [(ep, room) for ep, room in items if ep.kind == kind and not room.is_annex]
+            if len(hit) >= limit:
+                hit.sort(key=lambda er: worsening(kind, er[0].value, er[1].alerts[kind].threshold), reverse=True)
+                out[kind] = hit
+        return out
+
     def _digest(self, items: list[tuple[Episode, Room]], due: dict[str, str]) -> Digest:
+        groups = self.household(items)
+        grouped = {ep.key for hit in groups.values() for ep, _ in hit}
         out = [
-            Item(ep, room.name, room.alerts[ep.kind].severity, due.get(ep.key, REASON_ONGOING)) for ep, room in items
+            Item(ep, room.name, room.alerts[ep.kind].severity, due.get(ep.key, REASON_ONGOING))
+            for ep, room in items
+            if ep.key not in grouped
         ]
+        for hit in groups.values():
+            reasons = [due.get(ep.key, REASON_ONGOING) for ep, _ in hit]
+            reason = next((r for r in (REASON_NEW, REASON_WORSE, REASON_REMINDER) if r in reasons), REASON_ONGOING)
+            severity = max((room.alerts[ep.kind].severity for ep, room in hit), key=_severity_rank)
+            out.insert(
+                0,
+                Item(
+                    hit[0][0], hit[0][1].name, severity, reason, [ep for ep, _ in hit], [room.name for _, room in hit]
+                ),
+            )
         changed = [i.severity for i in out if i.reason != REASON_ONGOING] or [i.severity for i in out]
         return Digest(out, max(changed, key=_severity_rank))
 
@@ -645,7 +836,10 @@ class Engine:
         self.shown = True
         self.cleared()
         for item in digest.items:
-            item.episode.notified_at, item.episode.notified_value = now, item.episode.value
+            for ep in item.all_episodes:
+                if ep.notified_at is not None and item.reason == REASON_REMINDER:
+                    ep.reminders += 1
+                ep.notified_at, ep.notified_value = now, ep.value
         self.last_keys = digest.keys
 
     def clear_failed(self, now: datetime) -> bool:

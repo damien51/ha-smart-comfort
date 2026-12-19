@@ -55,9 +55,10 @@ def _minutes(minimum: int = 0) -> NumberSelector:
 
 
 def _number(unit: str | None = None, step: float = 0.1, minimum: float = -50, maximum: float = 5000) -> NumberSelector:
-    return NumberSelector(
-        NumberSelectorConfig(min=minimum, max=maximum, step=step, mode=NumberSelectorMode.BOX, unit_of_measurement=unit)
-    )
+    config: dict[str, Any] = {"min": minimum, "max": maximum, "step": step, "mode": NumberSelectorMode.BOX}
+    if unit is not None:
+        config["unit_of_measurement"] = unit
+    return NumberSelector(NumberSelectorConfig(**config))
 
 
 PERCENT = NumberSelector(
@@ -92,6 +93,28 @@ AIR_INDEX = [
     *({"integration": platform, "domain": "sensor"} for platform in k.AIR_PLATFORMS),
 ]
 OPENINGS = [{"domain": "binary_sensor", "device_class": ["window", "door", "opening", "garage_door"]}]
+# What can say "on vacation": a boolean, a calendar (an event on), a schedule or a binary sensor.
+VACATION = ["input_boolean", "calendar", "schedule", "binary_sensor"]
+
+
+def _list_text(value: Any, default: tuple) -> str:
+    """A list option as the form's text ("7, 15, 24, 30")."""
+    if value is None:
+        value = default
+    if isinstance(value, str):
+        return value
+    return ", ".join(f"{v:g}" if isinstance(v, float) else str(v) for v in value)
+
+
+def _minutes_text(value: Any) -> str:
+    """The critical reminders as the form's text ("15, 30, 60")."""
+    if value is None:
+        value = k.DEFAULT_CRITICAL_REMINDERS
+    if isinstance(value, str):
+        return value
+    return ", ".join(str(v) for v in value)
+
+
 PRESENCE = [
     {"domain": "zone"},
     {"domain": "person"},
@@ -123,7 +146,7 @@ def _opt(key: str, value: Any) -> vol.Optional:
 
 
 # Device settings the options flow doesn't show (air conditioners, fans): left as they are when it saves.
-PANEL_ONLY_FIELDS = (k.CONF_WAIT_COVERS,)
+PANEL_ONLY_FIELDS = (k.CONF_WAIT_COVERS, k.CONF_MAX_RUNTIME, k.CONF_REST_TIME)
 # Control settings the options flow doesn't show: left as they are when it saves.
 PANEL_ONLY = frozenset(
     {
@@ -132,6 +155,8 @@ PANEL_ONLY = frozenset(
         k.CONF_COVERS,
         k.CONF_SHOWER_RISE,
         k.CONF_SHOWER_BOOST,
+        k.CONF_CONFIRM_TRIES,
+        k.CONF_SIMULATION_MINUTES,
         k.CONF_CENTRAL_HEATING,
     }
 )
@@ -188,6 +213,16 @@ def _general_schema(hass: HomeAssistant, o: dict[str, Any], first: bool = False)
                 k.CONF_DIGEST_WINDOW, default=o.get(k.CONF_DIGEST_WINDOW, k.DEFAULT_DIGEST_WINDOW)
             ): _minutes(),
             vol.Required(k.CONF_REMINDER, default=o.get(k.CONF_REMINDER, k.DEFAULT_REMINDER)): _minutes(),
+            vol.Required(k.CONF_CRITICAL_REMINDERS, default=_minutes_text(o.get(k.CONF_CRITICAL_REMINDERS))): TEXT,
+            vol.Required(k.CONF_FLOOD_COUNT, default=o.get(k.CONF_FLOOD_COUNT, k.DEFAULT_FLOOD_COUNT)): _number(
+                None, 1, 0, 100
+            ),
+            vol.Required(k.CONF_FLOOD_MINUTES, default=o.get(k.CONF_FLOOD_MINUTES, k.DEFAULT_FLOOD_MINUTES)): _minutes(
+                1
+            ),
+            vol.Required(
+                k.CONF_HOUSEHOLD_ROOMS, default=o.get(k.CONF_HOUSEHOLD_ROOMS, k.DEFAULT_HOUSEHOLD_ROOMS)
+            ): _number(None, 1, 0, 50),
             vol.Required(k.CONF_SNOOZE_DURATION, default=o.get(k.CONF_SNOOZE_DURATION, k.DEFAULT_SNOOZE)): _minutes(1),
             vol.Required(
                 k.CONF_STARTUP_GRACE, default=o.get(k.CONF_STARTUP_GRACE, k.DEFAULT_STARTUP_GRACE)
@@ -196,6 +231,32 @@ def _general_schema(hass: HomeAssistant, o: dict[str, Any], first: bool = False)
             _opt(k.CONF_QUIET_START, o.get(k.CONF_QUIET_START)): TimeSelector(),
             _opt(k.CONF_QUIET_END, o.get(k.CONF_QUIET_END)): TimeSelector(),
             _opt(k.CONF_PRESENCE, _as_list(o.get(k.CONF_PRESENCE))): _pick(PRESENCE, multiple=True),
+            _opt(k.CONF_VACATION, o.get(k.CONF_VACATION)): _entity(VACATION),
+            vol.Required(k.CONF_GUEST_MARGIN, default=o.get(k.CONF_GUEST_MARGIN, k.DEFAULT_GUEST_MARGIN)): _number(
+                "°C", 0.5, 0, 5
+            ),
+            _opt(k.CONF_BRIEFING_TIME, o.get(k.CONF_BRIEFING_TIME)): TimeSelector(),
+            vol.Required(
+                k.CONF_BRIEFING_DETAIL, default=o.get(k.CONF_BRIEFING_DETAIL, k.DEFAULT_BRIEFING_DETAIL)
+            ): _select(list(k.BRIEFING_DETAILS), k.CONF_BRIEFING_DETAIL),
+            _opt(k.CONF_FORECAST, o.get(k.CONF_FORECAST)): _entity("weather"),
+            vol.Required(
+                k.CONF_DAY_CUTOFFS, default=_list_text(o.get(k.CONF_DAY_CUTOFFS), k.DEFAULT_DAY_CUTOFFS)
+            ): TEXT,
+            _opt(k.CONF_TARIFF, o.get(k.CONF_TARIFF)): _entity(["sensor", "select", "input_select", "binary_sensor"]),
+            _opt(k.CONF_TARIFF_TOMORROW, o.get(k.CONF_TARIFF_TOMORROW)): _entity(["sensor", "select", "input_select"]),
+            vol.Required(
+                k.CONF_TARIFF_EXPENSIVE, default=_list_text(o.get(k.CONF_TARIFF_EXPENSIVE), k.DEFAULT_TARIFF_EXPENSIVE)
+            ): TEXT,
+            vol.Required(k.CONF_TARIFF_REDUCE, default=o.get(k.CONF_TARIFF_REDUCE, k.DEFAULT_TARIFF_REDUCE)): _number(
+                "°C", 0.5, 0, 10
+            ),
+            vol.Required(k.CONF_TARIFF_COOL, default=o.get(k.CONF_TARIFF_COOL, k.DEFAULT_TARIFF_COOL)): _number(
+                "°C", 0.5, 0, 10
+            ),
+            vol.Required(
+                k.CONF_PRECOOL_MARGIN, default=o.get(k.CONF_PRECOOL_MARGIN, k.DEFAULT_PRECOOL_MARGIN)
+            ): _number("°C", 0.5, 0, 5),
             vol.Required(
                 k.CONF_CLEAR_WHEN_RESOLVED, default=o.get(k.CONF_CLEAR_WHEN_RESOLVED, True)
             ): BooleanSelector(),

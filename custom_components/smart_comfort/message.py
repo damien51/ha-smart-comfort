@@ -8,6 +8,7 @@ from datetime import datetime
 from .const import (
     KIND_AIR_TO_DRY,
     KIND_BAD_AIR_OUTSIDE,
+    KIND_CAN_CLOSE,
     KIND_CLOSE_WINDOWS,
     KIND_CO2,
     KIND_CONDENSATION,
@@ -25,7 +26,7 @@ from .const import (
     KIND_VENTILATE,
     KIND_WINDOW_OPEN_COLD,
 )
-from .engine import REASON_NEW, REASON_WORSE, Digest, _severity_rank
+from .engine import REASON_NEW, REASON_WORSE, Digest, Summary, _severity_rank
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ ICONS = {
     KIND_VENTILATE: "🪟",
     KIND_TOO_COLD: "❄️",
     KIND_WINDOW_OPEN_COLD: "🥶",
+    KIND_CAN_CLOSE: "✅",
     KIND_CO2: "🌬️",
     KIND_TVOC: "🧪",
     KIND_HCHO: "⚗️",
@@ -68,6 +70,10 @@ FALLBACK = {
     "line_ventilate": "{temperature} °C inside, {outdoor} °C outside — open the windows",
     "line_close_windows": "{outdoor} °C outside, {temperature} °C inside — close {openings}",
     "line_window_open_cold": "{openings} open, {outdoor} °C outside",
+    "line_can_close": "CO₂ back to {value} ppm, {outdoor} °C outside — you can close {openings}",
+    "line_can_close_rate": (
+        "CO₂ back to {value} ppm ({ach} air changes an hour), {outdoor} °C outside — you can close {openings}"
+    ),
     "line_co2_high": "CO₂ {value} ppm — air the room",
     "line_tvoc_high": "volatile organic compounds {value} µg/m³, above {threshold} µg/m³ — air the room",
     "line_hcho_high": "formaldehyde {value} µg/m³, above {threshold} µg/m³ — air the room",
@@ -86,10 +92,16 @@ FALLBACK = {
     "action_snooze": "Snooze {hours} h",
     "action_snooze_minutes": "Snooze {minutes} min",
     "action_ack": "Got it",
+    "household_too_hot": "Heat wave at home",
+    "household_too_cold": "Cold spell at home",
+    "household_room": "{room} {value} °C",
+    "title_summary": "{room}: {count} alerts in {duration}",
+    "line_summary": "{icons} — grouped to spare you the notifications, the room is quiet again",
 }
 
 DIGITS = {
     KIND_CO2: 0,
+    KIND_CAN_CLOSE: 0,
     KIND_TVOC: 0,
     KIND_HCHO: 0,
     KIND_POLLUTED: 0,
@@ -140,6 +152,8 @@ def problem_text(
         key = "line_polluted_air_index"
     elif kind == KIND_CONDENSATION and isinstance(value, (int, float)) and value <= 0:
         key = "line_condensation"  # At or below the dew point: condensing already.
+    elif kind == KIND_CAN_CLOSE and isinstance(details.get("ach"), (int, float)):
+        key = "line_can_close_rate"  # How well the window aired the room.
     return format_text(
         texts,
         key,
@@ -149,6 +163,7 @@ def problem_text(
         temperature=number(texts, details.get("temperature")),
         openings=openings,
         pollutant=POLLUTANTS.get(str(details.get("metric")), "PM2.5"),
+        ach=number(texts, details.get("ach")),
     )
 
 
@@ -161,7 +176,15 @@ def render(
     problems: list[str] = []
     for item in digest.items:
         ep = item.episode
-        problem = problem_text(texts, ep.kind, ep.value, ep.details, names)
+        if item.household:
+            problem = ", ".join(
+                format_text(texts, "household_room", room=room, value=number(texts, e.value))
+                for room, e in zip(item.rooms, item.all_episodes, strict=False)
+            )
+            room_label = format_text(texts, f"household_{ep.kind}")
+        else:
+            problem = problem_text(texts, ep.kind, ep.value, ep.details, names)
+            room_label = item.room_name
         if item.reason == REASON_WORSE:
             problem += f" ({format_text(texts, 'worse')})"
         elif item.reason != REASON_NEW:
@@ -169,14 +192,28 @@ def render(
                 f" ({format_text(texts, 'since', duration=duration(texts, (now - ep.since).total_seconds() / 60))})"
             )
         problems.append(problem)
-        line = format_text(texts, "room_line", room=item.room_name, problem=problem)
+        line = format_text(texts, "room_line", room=room_label, problem=problem)
         lines.append(f"{ICONS.get(ep.kind, '')} {line}".strip())
     top = max(digest.items, key=lambda i: (i.reason != "ongoing", _severity_rank(i.severity)))
     icon = ICONS.get(top.episode.kind, "")
     if len(digest.items) == 1:
-        title = format_text(texts, "title_one", room=top.room_name)
+        title = format_text(
+            texts,
+            "title_one",
+            room=format_text(texts, f"household_{top.episode.kind}") if top.household else top.room_name,
+        )
         message = problems[0]
     else:
         title = format_text(texts, "title_many", count=len(digest.items))
         message = "\n".join(lines)
     return f"{icon} {title}".strip(), message, icon
+
+
+def render_summary(summary: Summary, texts: dict[str, str]) -> tuple[str, str]:
+    """(title, message) of a flood guard summary."""
+    minutes = (summary.end - summary.start).total_seconds() / 60
+    title = format_text(
+        texts, "title_summary", room=summary.room_name, count=summary.count, duration=duration(texts, minutes)
+    )
+    icons = " ".join(ICONS.get(kind, "") for kind in summary.kinds).strip()
+    return title, format_text(texts, "line_summary", icons=icons)

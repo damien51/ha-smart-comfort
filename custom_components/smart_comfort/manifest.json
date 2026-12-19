@@ -1,7 +1,7 @@
 {
   "domain": "smart_comfort",
   "name": "Smart Comfort",
-  "after_dependencies": ["frontend", "http", "lovelace", "mobile_app", "notify", "websocket_api"],
+  "after_dependencies": ["frontend", "http", "lovelace", "mobile_app", "notify", "recorder", "websocket_api"],
   "categories": ["climate"],
   "codeowners": ["@juju35"],
   "config_flow": true,
@@ -11,5 +11,5 @@
   "issue_tracker": "https://github.com/juju35/ha-smart-comfort/issues",
   "requirements": ["ruamel.yaml==0.19.1"],
   "single_config_entry": true,
-  "version": "3.1.2"
+  "version": "4.0.0"
 }
