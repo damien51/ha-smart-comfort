@@ -33,8 +33,10 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from .activity import CLEARED, FAILED, MANUAL, NOTIFIED, RESET, Activity
 from .airing import Advice, advise, efficiency
 from .briefing import HOT_DAYS, Day, plan, render_briefing
-from .config import Device, HeatingDevice, Room, Settings, concentration, in_window, slugify
+from .config import Device, HeatingDevice, Room, Settings, concentration, in_window, season_of, slugify
 from .const import (
+    AC_MODE_COOL,
+    AC_MODE_HEAT,
     ACTION_ACK,
     ACTION_SNOOZE,
     BOOST_FAMILIES,
@@ -967,19 +969,41 @@ class SmartComfort:
         return False
 
     def heating_states(self, room: Room) -> tuple[dict[str, str | None], dict[str, datetime]]:
-        """States of the heaters' schedule, Tempo and off-peak entities; when each schedule turns on next."""
+        """States of the heaters' schedule, Tempo and off-peak entities, and of the air conditioner's schedule and
+        presence sensor; when each schedule turns on next."""
         states: dict[str, str | None] = {}
         next_on: dict[str, datetime] = {}
-        for heater in room.heating:
-            for entity_id in heater.entities:
+        programs = [(heater.entities, heater.schedule) for heater in room.heating]
+        if room.climate is not None:
+            programs.append((room.climate.entities, room.climate.schedule))
+        for entities, schedule in programs:
+            for entity_id in entities:
                 state = self.hass.states.get(entity_id)
                 states[entity_id] = None if state is None or state.state in BAD_STATES else state.state
-            if heater.schedule and states.get(heater.schedule) == "off":
-                raw = self.hass.states.get(heater.schedule).attributes.get("next_event")  # type: ignore[union-attr]
+            if schedule and states.get(schedule) == "off":
+                raw = self.hass.states.get(schedule).attributes.get("next_event")  # type: ignore[union-attr]
                 when = raw if isinstance(raw, datetime) else dt_util.parse_datetime(str(raw)) if raw else None
                 if when is not None:
-                    next_on[heater.schedule] = dt_util.as_utc(when)
+                    next_on[schedule] = dt_util.as_utc(when)
         return states, next_on
+
+    def slot_data(self, room: Room) -> dict[str, Any]:
+        """The additional data of the air conditioner's schedule's slot now on (Home Assistant's schedule helper:
+        each block may carry data, here a `temperature` and a `mode`, cool or heat): {} outside its slots."""
+        dev = room.climate
+        if (
+            dev is None
+            or not dev.schedule
+            or (state := self.hass.states.get(dev.schedule)) is None
+            or state.state != "on"
+        ):
+            return {}
+        out: dict[str, Any] = {}
+        if (temperature := _number(state.attributes.get("temperature"))) is not None:
+            out["temperature"] = float(temperature)
+        if (mode := str(state.attributes.get("mode") or "").strip().lower()) in (AC_MODE_COOL, AC_MODE_HEAT):
+            out["mode"] = mode
+        return out
 
     def _outdoor_gone(self, settled: bool) -> bool:
         """Every outdoor temperature entity no longer exists (not just unavailable)."""
@@ -1112,8 +1136,10 @@ class SmartComfort:
             humidity=reading.humidity,
             full_tanks=self._full_tanks(room),
         )
-        if room.heating:
+        if room.heating or room.climate is not None:
             ctx.states, ctx.next_on = self.heating_states(room)
+        if room.climate is not None:
+            ctx.slot = self.slot_data(room)
         if room.covers:
             ctx.sun_elevation, ctx.sun_azimuth = self.sun_elevation(), self.sun_azimuth()
             behind = {e for c in room.covers for e in c.openings}
@@ -1307,7 +1333,7 @@ class SmartComfort:
             for room in self.settings.rooms:
                 readings[room.id], contexts[room.id] = self.reading(room, now)
                 states_by_room[room.id] = self.device_states(room)
-                if room.heating and self.control_enabled and self.families.get("heating", True):
+                if (room.heating or room.climate) and self.control_enabled and self.families.get("heating", True):
                     setpoints = self.controller.heater_setpoints(room, states_by_room[room.id])
                     readings[room.id].heat_setpoint = max(setpoints, default=None)
             self.engine.guests = self.mode() == MODE_GUESTS
@@ -1322,6 +1348,7 @@ class SmartComfort:
             away = self.away()
             stove = self.stove_heating()
             winter, hot_day = self.winter(), self.day is not None and self.day.kind in HOT_DAYS
+            heating_season = season_of(dt_util.as_local(now).date(), *self.settings.heating_dates) == SEASON_HEATING
             if not (self.control_enabled and self.families.get("heating", True)):
                 self.controller.faults.clear()  # Its heaters left alone: no longer Smart Comfort's to judge.
             # Every room's context first: a device serving several rooms is driven by the one that needs it most.
@@ -1341,6 +1368,7 @@ class SmartComfort:
                 ctx.away, ctx.stove_heating, ctx.local = away, stove, dt_util.as_local(now)
                 ctx.cool_offset, ctx.heat_offset = cool_offset, heat_offset
                 ctx.winter, ctx.hot_day = winter, hot_day
+                ctx.heating_season = heating_season
             for room in self.settings.rooms:
                 if lighting and room.lights:
                     commands += self.lights.evaluate(
