@@ -5,6 +5,7 @@ import { OLD_TABS, TABS } from "./tabs.js";
 import { clone, prune } from "./configuration.js";
 import { loadHaForm } from "./form.js";
 import { smartComfortPanelFold } from "./folded-top-bar.js";
+import { SMART_COMFORT_CLIMATE_CSS } from "./climate-styles.js";
 import { SCB_ICONS, scbBanner } from "./illustrated-header.js";
 import { STYLE } from "./styles.js";
 import { SMART_COMFORT_PHONE_CSS } from "./phone.js";
@@ -280,7 +281,7 @@ export class SmartComfortPanel extends HTMLElement {
             return;
           }
         }
-        if (this._tab === "overview") this._renderTab();
+        if (["overview", "climate_tab"].includes(this._tab)) this._renderTab();
         else {
           this._renderHead();
           // The schedule's line shows today's night cooling, briefing and expensive hours: redrawn with each status.
@@ -368,7 +369,7 @@ export class SmartComfortPanel extends HTMLElement {
     const root = this.shadowRoot;
     // The top bar is the living room across the page (as on the ENT ONE panel); the tabs under it. The unsaved
     // changes get a bar of their own under the content, sticky at the bottom so it stays in reach (as on System Hub).
-    root.innerHTML = `<style>${STYLE}${SMART_COMFORT_PHONE_CSS}</style>
+    root.innerHTML = `<style>${STYLE}${SMART_COMFORT_CLIMATE_CSS}${SMART_COMFORT_PHONE_CSS}</style>
       <div class="topbar"></div>
       <div class="tabs"><span class="tabmenu"></span><div class="tablist" role="tablist"></div></div>
       <div class="content"></div>
@@ -401,7 +402,7 @@ export class SmartComfortPanel extends HTMLElement {
 
   /**
    * The top bar: Smart Comfort, the points to watch as a pill, the comfort score, the outdoor temperature and the
-   * quiet night under it, the living room picturing the worst state; Notify now and the integration as round buttons.
+   * quiet night under it, the living room picturing the worst state with the open tab's own piece in front; Notify now and the integration as round buttons.
    * Hidden (option): the tabs alone, the menu button in front of them. The menu button is kept across redraws.
    */
   _renderHead() {
@@ -544,6 +545,11 @@ export class SmartComfortPanel extends HTMLElement {
   _renderTab() {
     const content = this.shadowRoot.querySelector(".content");
     if (!content) return;
+    // The top bar first: it measures the page, which must not be empty then (it would scroll back to its top).
+    if (this._config) this._renderHead();
+    // What is redrawn keeps the keyboard's focus and its sideways scroll (the elements that name themselves in data-focus).
+    const focused = this.shadowRoot.activeElement?.dataset?.focus;
+    const aside = content.querySelector?.(".clim-scroll")?.scrollLeft;
     content.innerHTML = "";
     this._forms = [];
     this._activityList = null;
@@ -563,6 +569,7 @@ export class SmartComfortPanel extends HTMLElement {
     }
     const render = {
       overview: () => this._renderOverview(content),
+      climate_tab: () => this._renderClimate(content),
       rooms: () => this._renderRooms(content),
       outdoors: () => this._renderOutdoors(content),
       alerts: () => this._renderAlerts(content),
@@ -571,12 +578,11 @@ export class SmartComfortPanel extends HTMLElement {
       yaml_tab: () => this._renderYaml(content),
       activity: () => this._renderActivity(content),
     }[this._tab];
-    this._renderHead();
     // The tab's header card: a compact header (the picture is the panel's top bar), then the blocks that open the tab
-    // (summary tiles, help, discover); the overview has no header of its own, the top bar is its header.
+    // (summary tiles, help, discover); the overview and the climate have no header of their own, the top bar is their header.
     // Settings and YAML have none (as in House Rules): their cards and their file bar open them.
     const top = this._el("div", "card shtop");
-    if (!["overview", "settings", "yaml_tab"].includes(this._tab)) top.append(scbBanner(this, this._tab, { compact: true }));
+    if (!["overview", "climate_tab", "settings", "yaml_tab"].includes(this._tab)) top.append(scbBanner(this, this._tab, { compact: true }));
     content.append(top);
     if (this._conflict) content.append(this._conflictCard());
     // Settings shows the file in its Source card.
@@ -588,6 +594,8 @@ export class SmartComfortPanel extends HTMLElement {
     while (top.nextElementSibling?.matches(".banner.info, .summary, .section-help, .discover, .start")) body.append(top.nextElementSibling);
     if (body.childElementCount) top.append(body);
     if (!top.childElementCount) top.remove();
+    if (focused) [...content.querySelectorAll("[data-focus]")].find((el) => el.dataset.focus === focused)?.focus({ preventScroll: true });
+    if (aside) content.querySelector(".clim-scroll")?.scrollTo(aside, 0);
   }
 
   _format(value, digits = 1) {
